@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Grid,
   Upload,
@@ -11,6 +11,9 @@ import {
   Image as ImageIcon,
   Tag,
   RotateCcw,
+  Maximize2,
+  Move,
+  ArrowLeftRight,
 } from 'lucide-react';
 
 const COLOR_PRESETS = [
@@ -30,11 +33,51 @@ const GRID_PRESETS = [
   { label: '8×8', rows: 8, cols: 8 },
 ];
 
+type AspectPresetKey =
+  | 'original'
+  | '1:1'
+  | '4:5'
+  | '3:4'
+  | '2:3'
+  | '8.5:11'
+  | '16:9'
+  | 'custom';
+
+interface AspectPresetOption {
+  key: AspectPresetKey;
+  label: string;
+  w?: number;
+  h?: number;
+}
+
+const ASPECT_PRESETS: AspectPresetOption[] = [
+  { key: 'original', label: 'Original Image (Default)' },
+  { key: '4:5', label: '4:5 (8×10, 16×20)', w: 4, h: 5 },
+  { key: '3:4', label: '3:4 (9×12, 18×24)', w: 3, h: 4 },
+  { key: '2:3', label: '2:3 (4×6, 8×12)', w: 2, h: 3 },
+  { key: '8.5:11', label: '8.5:11 (US Letter)', w: 8.5, h: 11 },
+  { key: '1:1', label: '1:1 (Square)', w: 1, h: 1 },
+  { key: '16:9', label: '16:9 (Widescreen)', w: 16, h: 9 },
+  { key: 'custom', label: 'Custom Ratio...' },
+];
+
+type FitMode = 'cover' | 'contain';
+
 export const GridStudio: React.FC = () => {
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageName, setImageName] = useState<string>('');
   const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(null);
-  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+
+  // Canvas / Paper Aspect Ratio & Framing
+  const [aspectPreset, setAspectPreset] = useState<AspectPresetKey>('original');
+  const [customRatioW, setCustomRatioW] = useState<number>(8);
+  const [customRatioH, setCustomRatioH] = useState<number>(10);
+  const [isFlipped, setIsFlipped] = useState<boolean>(false);
+  const [fitMode, setFitMode] = useState<FitMode>('cover');
+  const [zoom, setZoom] = useState<number>(100);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
 
   // Grid Controls (1 to 8 rows and columns)
   const [rows, setRows] = useState<number>(4);
@@ -51,6 +94,7 @@ export const GridStudio: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const panStartRef = useRef<{ clientX: number; clientY: number; startX: number; startY: number } | null>(null);
 
   // Clean up object URL on unmount or when replaced
   useEffect(() => {
@@ -61,16 +105,62 @@ export const GridStudio: React.FC = () => {
     };
   }, [imageUrl]);
 
+  // Compute target canvas dimensions based on aspect ratio selection
+  const canvasDimensions = useMemo(() => {
+    if (!imageDimensions) return null;
+
+    const { width: imgW, height: imgH } = imageDimensions;
+    if (aspectPreset === 'original') {
+      return { width: imgW, height: imgH };
+    }
+
+    let wRatio = 1;
+    let hRatio = 1;
+
+    if (aspectPreset === 'custom') {
+      wRatio = Math.max(0.1, customRatioW || 1);
+      hRatio = Math.max(0.1, customRatioH || 1);
+    } else {
+      const found = ASPECT_PRESETS.find((p) => p.key === aspectPreset);
+      if (found && found.w && found.h) {
+        wRatio = found.w;
+        hRatio = found.h;
+      }
+    }
+
+    if (isFlipped) {
+      [wRatio, hRatio] = [hRatio, wRatio];
+    }
+
+    const targetRatio = wRatio / hRatio;
+    const baseMax = Math.max(imgW, imgH);
+
+    if (targetRatio >= 1) {
+      return {
+        width: Math.round(baseMax),
+        height: Math.max(1, Math.round(baseMax / targetRatio)),
+      };
+    } else {
+      return {
+        width: Math.max(1, Math.round(baseMax * targetRatio)),
+        height: Math.round(baseMax),
+      };
+    }
+  }, [imageDimensions, aspectPreset, customRatioW, customRatioH, isFlipped]);
+
+  const canPan = aspectPreset !== 'original' || zoom !== 100;
+
   const drawCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     const img = imageRef.current;
-    if (!canvas || !img) return;
+    if (!canvas || !img || !canvasDimensions) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const width = img.naturalWidth;
-    const height = img.naturalHeight;
+    const { width, height } = canvasDimensions;
+    const imgW = img.naturalWidth;
+    const imgH = img.naturalHeight;
 
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
@@ -78,11 +168,29 @@ export const GridStudio: React.FC = () => {
     }
 
     ctx.clearRect(0, 0, width, height);
-    ctx.drawImage(img, 0, 0, width, height);
+
+    // Fill background for contain mode or zoomed-out framing
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, width, height);
+
+    // Calculate uniform scale preserving original image aspect ratio
+    const baseScale =
+      fitMode === 'cover'
+        ? Math.max(width / imgW, height / imgH)
+        : Math.min(width / imgW, height / imgH);
+
+    const effectiveScale = baseScale * (zoom / 100);
+    const drawW = imgW * effectiveScale;
+    const drawH = imgH * effectiveScale;
+
+    const drawX = (width - drawW) / 2 + panOffset.x;
+    const drawY = (height - drawH) / 2 + panOffset.y;
+
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
 
     if (!showGrid) return;
 
-    // Scale line width relative to image resolution so thickness feels consistent
+    // Scale line width relative to canvas resolution so thickness feels consistent
     const scaleFactor = Math.max(width, height) / 900;
     const effectiveLineWidth = Math.max(thickness, thickness * scaleFactor);
 
@@ -140,7 +248,19 @@ export const GridStudio: React.FC = () => {
     }
 
     ctx.restore();
-  }, [rows, columns, gridColor, thickness, opacity, showGrid, showLabels]);
+  }, [
+    canvasDimensions,
+    fitMode,
+    zoom,
+    panOffset,
+    rows,
+    columns,
+    gridColor,
+    thickness,
+    opacity,
+    showGrid,
+    showLabels,
+  ]);
 
   useEffect(() => {
     drawCanvas();
@@ -156,6 +276,8 @@ export const GridStudio: React.FC = () => {
       setImageDimensions({ width: img.naturalWidth, height: img.naturalHeight });
       setImageName(file.name);
       setImageUrl(nextUrl);
+      setPanOffset({ x: 0, y: 0 });
+      setZoom(100);
     };
     img.src = nextUrl;
   };
@@ -169,7 +291,7 @@ export const GridStudio: React.FC = () => {
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
-    setIsDragging(false);
+    setIsDraggingFile(false);
     const file = e.dataTransfer.files?.[0];
     if (file) {
       loadFile(file);
@@ -181,8 +303,62 @@ export const GridStudio: React.FC = () => {
     setImageUrl(null);
     setImageName('');
     setImageDimensions(null);
+    setPanOffset({ x: 0, y: 0 });
+    setZoom(100);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
+    }
+  };
+
+  const handleAspectPresetChange = (nextKey: AspectPresetKey) => {
+    setAspectPreset(nextKey);
+    setIsFlipped(false);
+    setPanOffset({ x: 0, y: 0 });
+    setZoom(100);
+  };
+
+  const handleResetFraming = () => {
+    setPanOffset({ x: 0, y: 0 });
+    setZoom(100);
+  };
+
+  // Pointer-based drag-to-pan on canvas
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!canPan || !imageUrl) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsPanning(true);
+    panStartRef.current = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      startX: panOffset.x,
+      startY: panOffset.y,
+    };
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isPanning || !panStartRef.current || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const scaleX = canvasRef.current.width / rect.width;
+    const scaleY = canvasRef.current.height / rect.height;
+
+    const dx = (e.clientX - panStartRef.current.clientX) * scaleX;
+    const dy = (e.clientY - panStartRef.current.clientY) * scaleY;
+
+    setPanOffset({
+      x: panStartRef.current.startX + dx,
+      y: panStartRef.current.startY + dy,
+    });
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isPanning) {
+      setIsPanning(false);
+      panStartRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
     }
   };
 
@@ -247,12 +423,12 @@ export const GridStudio: React.FC = () => {
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              setIsDragging(true);
+              setIsDraggingFile(true);
             }}
-            onDragLeave={() => setIsDragging(false)}
+            onDragLeave={() => setIsDraggingFile(false)}
             onDrop={handleDrop}
             className={`relative border-2 border-dashed rounded-xl p-4 text-center transition-colors cursor-pointer ${
-              isDragging
+              isDraggingFile
                 ? 'border-indigo-400 bg-indigo-500/10'
                 : 'border-slate-600 bg-slate-900/50 hover:border-indigo-500'
             }`}
@@ -294,6 +470,146 @@ export const GridStudio: React.FC = () => {
               >
                 <Trash2 className="w-4 h-4" />
               </button>
+            </div>
+          )}
+        </div>
+
+        {/* Canvas / Paper Aspect Ratio & Framing */}
+        <div className="border-t border-slate-700 pt-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-indigo-300 flex items-center gap-1.5">
+              <Maximize2 className="w-3.5 h-3.5" /> Paper / Canvas Aspect
+            </h3>
+            {aspectPreset !== 'original' && aspectPreset !== '1:1' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsFlipped((prev) => !prev);
+                  setPanOffset({ x: 0, y: 0 });
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 border border-slate-700 text-slate-300 hover:border-indigo-500 hover:text-indigo-300 transition-colors"
+                title="Swap width and height orientation"
+              >
+                <ArrowLeftRight className="w-3 h-3" /> Flip
+              </button>
+            )}
+          </div>
+
+          <select
+            value={aspectPreset}
+            onChange={(e) => handleAspectPresetChange(e.target.value as AspectPresetKey)}
+            aria-label="Paper or canvas aspect ratio"
+            className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+          >
+            {ASPECT_PRESETS.map((preset) => (
+              <option key={preset.key} value={preset.key}>
+                {preset.label}
+              </option>
+            ))}
+          </select>
+
+          {aspectPreset === 'custom' && (
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="custom-ratio-w" className="text-[11px] text-slate-400 block mb-1">
+                  Width Ratio
+                </label>
+                <input
+                  id="custom-ratio-w"
+                  type="number"
+                  min={1}
+                  max={100}
+                  step="0.5"
+                  value={customRatioW}
+                  onChange={(e) => setCustomRatioW(Math.max(0.1, parseFloat(e.target.value) || 1))}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label htmlFor="custom-ratio-h" className="text-[11px] text-slate-400 block mb-1">
+                  Height Ratio
+                </label>
+                <input
+                  id="custom-ratio-h"
+                  type="number"
+                  min={1}
+                  max={100}
+                  step="0.5"
+                  value={customRatioH}
+                  onChange={(e) => setCustomRatioH(Math.max(0.1, parseFloat(e.target.value) || 1))}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+          )}
+
+          {aspectPreset !== 'original' && (
+            <div className="flex flex-col gap-3 bg-slate-900/50 border border-slate-700/70 rounded-xl p-3">
+              {/* Fit Mode */}
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFitMode('cover');
+                    setPanOffset({ x: 0, y: 0 });
+                  }}
+                  className={`py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    fitMode === 'cover'
+                      ? 'bg-indigo-500/20 border-indigo-500 text-indigo-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Fill Canvas (Crop)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFitMode('contain');
+                    setPanOffset({ x: 0, y: 0 });
+                  }}
+                  className={`py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    fitMode === 'contain'
+                      ? 'bg-indigo-500/20 border-indigo-500 text-indigo-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Fit Whole Image
+                </button>
+              </div>
+
+              {/* Zoom Slider */}
+              <div>
+                <div className="flex justify-between text-xs text-slate-300 mb-1">
+                  <label htmlFor="image-zoom-slider">Image Scale</label>
+                  <span className="font-mono text-indigo-400 font-semibold">{zoom}%</span>
+                </div>
+                <input
+                  id="image-zoom-slider"
+                  type="range"
+                  min={50}
+                  max={250}
+                  step={5}
+                  value={zoom}
+                  onChange={(e) => setZoom(parseInt(e.target.value, 10))}
+                  className="w-full accent-indigo-500 bg-slate-900 rounded-lg h-2 cursor-pointer"
+                />
+              </div>
+
+              {/* Pan Hint & Recenter */}
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span className="flex items-center gap-1">
+                  <Move className="w-3 h-3 text-indigo-400" /> Drag preview to pan
+                </span>
+                {(panOffset.x !== 0 || panOffset.y !== 0 || zoom !== 100) && (
+                  <button
+                    type="button"
+                    onClick={handleResetFraming}
+                    className="text-indigo-400 hover:text-indigo-300 font-semibold"
+                  >
+                    Recenter
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -538,14 +854,15 @@ export const GridStudio: React.FC = () => {
 
       {/* Right Column: Canvas Preview */}
       <div className="lg:col-span-2 bg-slate-900/90 border border-slate-800 p-4 rounded-2xl flex flex-col gap-3 min-h-[480px]">
-        <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-1">
           <span className="font-semibold text-slate-300">
             Live Grid Preview ({columns} × {rows} grid)
           </span>
-          {imageDimensions && (
+          {canvasDimensions && (
             <span className="font-mono text-[11px]">
-              Cell aspect: {Math.round(imageDimensions.width / columns)} ×{' '}
-              {Math.round(imageDimensions.height / rows)} px
+              Canvas: {canvasDimensions.width} × {canvasDimensions.height} px • Cell:{' '}
+              {Math.round(canvasDimensions.width / columns)} ×{' '}
+              {Math.round(canvasDimensions.height / rows)} px
             </span>
           )}
         </div>
@@ -554,7 +871,17 @@ export const GridStudio: React.FC = () => {
           {imageUrl ? (
             <canvas
               ref={canvasRef}
-              className="max-w-full max-h-[72vh] w-auto h-auto object-contain rounded-lg shadow-2xl"
+              onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={handleCanvasPointerUp}
+              onPointerCancel={handleCanvasPointerUp}
+              className={`max-w-full max-h-[72vh] w-auto h-auto object-contain rounded-lg shadow-2xl select-none ${
+                canPan
+                  ? isPanning
+                    ? 'cursor-grabbing touch-none'
+                    : 'cursor-grab touch-none'
+                  : ''
+              }`}
             />
           ) : (
             <div className="text-center max-w-sm flex flex-col items-center gap-3 p-6">
